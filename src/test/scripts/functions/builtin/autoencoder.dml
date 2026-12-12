@@ -1,0 +1,65 @@
+#-------------------------------------------------------------
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+#-------------------------------------------------------------
+
+X = read($X)
+hidden = read($hidden)
+order_rand = read($order_rand)
+L = nrow(hidden)
+K = 2 * L
+
+# W_rand holds the K initial matrices stacked by rows (zero-padded on the right)
+W_all = read($W_rand)
+sizes = rbind(as.matrix(ncol(X)), hidden)
+if( L > 1 )
+  sizes = rbind(sizes, rev(hidden[1:(L-1),]))
+sizes = rbind(sizes, as.matrix(ncol(X)))
+W_rand = list()
+beg = 1
+for( k in 1:K ) {
+  r = as.scalar(sizes[k+1,1])
+  c = as.scalar(sizes[k,1])
+  W_rand = append(W_rand, W_all[beg:(beg+r-1), 1:c])
+  beg = beg + r
+}
+
+[W0, b0, HIDDEN0, H_all0] = autoencoder(X=X, hidden_layers=hidden, max_epochs=0,
+  activation=$act, output_activation=$out_act, batch_size=$batch, step=$step,
+  decay=$decay, mu=$mu, W_rand=W_rand, order_rand=order_rand)
+[W, b, HIDDEN, H_all] = autoencoder(X=X, hidden_layers=hidden, max_epochs=$epochs,
+  activation=$act, output_activation=$out_act, batch_size=$batch, step=$step,
+  decay=$decay, mu=$mu, W_rand=W_rand, order_rand=order_rand)
+
+# reconstruction loss on the standardized data before and after training
+sds = colSds(X)
+Xs = (X - colMeans(X)) / ifelse(sds < 1e-12, 1, sds)
+loss = rbind(as.matrix(0.5 * sum((as.matrix(H_all0[K]) - Xs)^2)),
+  as.matrix(0.5 * sum((as.matrix(H_all[K]) - Xs)^2)))
+
+for( k in 1:K ) {
+  Wk = as.matrix(W[k])
+  bk = as.matrix(b[k])
+  write(Wk, $W + k)
+  write(bk, $b + k)
+}
+H1 = as.matrix(H_all[1])
+write(HIDDEN, $HIDDEN)
+write(H1, $H1)
+write(loss, $loss)
