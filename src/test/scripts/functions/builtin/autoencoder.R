@@ -26,7 +26,7 @@
 #
 # Arguments: input dir, act, out_act, epochs, batch size, step, decay, momentum, output dir
 # Inputs: X, hidden (layer sizes), W_rand (initial matrices stacked by rows), order_rand
-# Outputs: W1..W<2L>, b1..b<2L>, HIDDEN, H1 (output of the first layer)
+# Outputs: W1..W<2L>, b1..b<2L>, HIDDEN, H1 (output of the first layer), loss (final squared loss)
 
 args <- commandArgs(TRUE)
 library("Matrix")
@@ -134,3 +134,4 @@ for( k in 1:K ) {
 }
 writeOut(unshuffle(A[[L+1]]), "HIDDEN")
 writeOut(unshuffle(A[[2]]), "H1")
+writeOut(matrix(0.5 * sum((A[[K+1]] - X)^2)), "loss")

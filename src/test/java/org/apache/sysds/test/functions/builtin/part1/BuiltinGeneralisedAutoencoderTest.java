@@ -38,9 +38,9 @@ public class BuiltinGeneralisedAutoencoderTest extends AutomatedTestBase {
 	private final static int epochs = 5;
 	private final static int batch = 64;
 	private final static double step = 0.1;
-	private final static double decay = 0.95;
-	private final static double mu = 0.9;
 	private final static double tolerance = 2e-3;
+	// relative tolerance on the final loss of multi-worker training vs. the sequential R reference
+	private final static double lossTolerance = 0.05;
 
 	@Override
 	public void setUp() {
@@ -50,30 +50,54 @@ public class BuiltinGeneralisedAutoencoderTest extends AutomatedTestBase {
 
 	@Test
 	public void testTwoLayersTanh() {
-		runAutoencoderTest(new int[] {12, 4}, "tanh");
+		runAutoencoderTest(new int[] {12, 4}, "tanh", false, 1, "BSP", 0.9, 0.95);
 	}
 
 	@Test
 	public void testThreeLayersTanh() {
-		runAutoencoderTest(new int[] {16, 8, 3}, "tanh");
+		runAutoencoderTest(new int[] {16, 8, 3}, "tanh", false, 1, "BSP", 0.9, 0.95);
 	}
 
 	@Test
 	public void testFiveLayersTanh() {
-		runAutoencoderTest(new int[] {18, 14, 10, 6, 3}, "tanh");
+		runAutoencoderTest(new int[] {18, 14, 10, 6, 3}, "tanh", false, 1, "BSP", 0.9, 0.95);
 	}
 
 	@Test
 	public void testThreeLayersSigmoid() {
-		runAutoencoderTest(new int[] {16, 8, 3}, "sigmoid");
+		runAutoencoderTest(new int[] {16, 8, 3}, "sigmoid", false, 1, "BSP", 0.9, 0.95);
 	}
 
 	@Test
 	public void testFourLayersRelu() {
-		runAutoencoderTest(new int[] {16, 12, 8, 4}, "relu");
+		runAutoencoderTest(new int[] {16, 12, 8, 4}, "relu", false, 1, "BSP", 0.9, 0.95);
 	}
 
-	private void runAutoencoderTest(int[] hidden, String act) {
+	@Test
+	public void testParamservBSPOneWorker() {
+		runAutoencoderTest(new int[] {16, 8, 3}, "tanh", true, 1, "BSP", 0.9, 0.95);
+	}
+
+	@Test
+	public void testParamservASPOneWorker() {
+		runAutoencoderTest(new int[] {16, 8, 3}, "tanh", true, 1, "ASP", 0.9, 0.95);
+	}
+
+	// 150 rows per worker and batches of 64, 64 and 22 rows
+	@Test
+	public void testParamservBSPTwoWorkers() {
+		runAutoencoderTest(new int[] {16, 8, 3}, "tanh", true, 2, "BSP", 0.9, 0.5);
+	}
+
+	// 100 rows per worker and batches of 64 and 36 rows; without momentum, because stale
+	// asynchronous gradients combined with momentum 0.9 make the training diverge
+	@Test
+	public void testParamservASPThreeWorkers() {
+		runAutoencoderTest(new int[] {16, 8, 3}, "tanh", true, 3, "ASP", 0, 0.5);
+	}
+
+	private void runAutoencoderTest(int[] hidden, String act, boolean usePs, int workers, String utype,
+		double mu, double decay) {
 		loadTestConfiguration(getTestConfiguration(TEST_NAME));
 		int K = 2 * hidden.length;
 
@@ -83,7 +107,8 @@ public class BuiltinGeneralisedAutoencoderTest extends AutomatedTestBase {
 			"W_rand=" + input("W_rand"), "order_rand=" + input("order_rand"), "act=" + act, "out_act=none",
 			"epochs=" + epochs, "batch=" + batch, "step=" + step, "decay=" + decay, "mu=" + mu,
 			"W=" + output("W"), "b=" + output("b"), "HIDDEN=" + output("HIDDEN"), "H1=" + output("H1"),
-			"loss=" + output("loss")};
+			"loss=" + output("loss"), "use_ps=" + String.valueOf(usePs).toUpperCase(), "workers=" + workers,
+			"utype=" + utype};
 		fullRScriptName = HOME + TEST_NAME + ".R";
 		rCmd = getRCmd(inputDir(), act, "none", String.valueOf(epochs), String.valueOf(batch),
 			String.valueOf(step), String.valueOf(decay), String.valueOf(mu), expectedDir());
@@ -117,17 +142,24 @@ public class BuiltinGeneralisedAutoencoderTest extends AutomatedTestBase {
 		runTest(true, false, null, -1);
 		runRScript(true);
 
-		for(int k = 1; k <= K; k++) {
-			compare("W" + k);
-			compare("b" + k);
-		}
-		compare("HIDDEN");
-		compare("H1");
-
 		HashMap<MatrixValue.CellIndex, Double> loss = readDMLMatrixFromOutputDir("loss");
 		double loss0 = loss.get(new MatrixValue.CellIndex(1, 1));
 		double loss1 = loss.get(new MatrixValue.CellIndex(2, 1));
 		Assert.assertTrue("loss did not decrease: " + loss0 + " -> " + loss1, loss1 < loss0);
+
+		if(!usePs || workers == 1) {
+			// one worker sees the same batches in the same order as the sequential algorithm
+			for(int k = 1; k <= K; k++) {
+				compare("W" + k);
+				compare("b" + k);
+			}
+			compare("HIDDEN");
+			compare("H1");
+		}
+		else {
+			double lossR = readRMatrixFromExpectedDir("loss").get(new MatrixValue.CellIndex(1, 1));
+			Assert.assertEquals("final loss of paramserv vs. sequential R", 1, loss1 / lossR, lossTolerance);
+		}
 	}
 
 	private void compare(String name) {

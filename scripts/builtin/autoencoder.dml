@@ -46,6 +46,13 @@
 #                    to initialize the weights; W_rand[k] has the shape of W[k]
 # order_rand         Optional n x 1 vector whose ordering defines the row shuffle
 # verbose            If TRUE, prints the objective of each mini-batch
+# use_ps             If TRUE, trains with the local parameter server (paramserv) instead of
+#                    the sequential loop; each worker sends the gradients of every mini-batch
+#                    and the rows are split into disjoint contiguous blocks; verbose and the
+#                    per-epoch full_obj output are not available in this mode
+# ps_workers         Number of parameter server workers
+# ps_utype           Parameter server update type: "BSP" or "ASP"; with several ASP workers the
+#                    stale gradients add to the momentum, so a high mu can make training diverge
 # ---------------------------------------------------------------------------------------------
 #
 # OUTPUT:
@@ -63,7 +70,7 @@ m_autoencoder = function(Matrix[Double] X, Matrix[Double] hidden_layers, Integer
   String activation = "tanh", String output_activation = "none", Boolean standardize = TRUE,
   Boolean full_obj = FALSE, Integer batch_size = 256, Double step = 1e-5, Double decay = 0.95,
   Double mu = 0.9, List[Unknown] W_rand = list(), Matrix[Double] order_rand = matrix(0, rows=0, cols=0),
-  Boolean verbose = FALSE)
+  Boolean verbose = FALSE, Boolean use_ps = FALSE, Integer ps_workers = 1, String ps_utype = "BSP")
   return(List[Unknown] W, List[Unknown] b, Matrix[Double] HIDDEN, List[Unknown] H_all)
 {
   n = nrow(X)
@@ -75,14 +82,16 @@ m_autoencoder = function(Matrix[Double] X, Matrix[Double] hidden_layers, Integer
     stop("autoencoder: X must have at least two rows, but has " + n)
   if( L < 1 | sum(hidden_layers < 1) > 0 )
     stop("autoencoder: hidden_layers must be a non-empty vector of positive layer sizes")
-  if( !isValidActivation(activation) | activation == "none" )
+  if( !autoencoder_isValidActivation(activation) | activation == "none" )
     stop("autoencoder: unsupported activation '" + activation + "'")
-  if( !isValidActivation(output_activation) )
+  if( !autoencoder_isValidActivation(output_activation) )
     stop("autoencoder: unsupported output_activation '" + output_activation + "'")
   if( length(W_rand) != 0 & length(W_rand) != K )
     stop("autoencoder: W_rand must be empty or contain " + K + " matrices, but contains " + length(W_rand))
   if( length(order_rand) != 0 & (nrow(order_rand) != n | ncol(order_rand) != 1) )
     stop("autoencoder: order_rand must be a " + n + " x 1 vector")
+  if( use_ps & (ps_workers < 1 | (ps_utype != "BSP" & ps_utype != "ASP")) )
+    stop("autoencoder: ps_workers must be positive and ps_utype must be BSP or ASP")
 
   # layer sizes: m, h1, ..., hL, ..., h1, m
   h = matrix(hidden_layers, rows=L, cols=1)
@@ -125,69 +134,75 @@ m_autoencoder = function(Matrix[Double] X, Matrix[Double] hidden_layers, Integer
   }
 
   if( full_obj ) {
-    [H, H_prime] = forwardPass(X, W, b, L, activation, output_activation)
-    print("EPOCHS=0 OBJ (FULL DATA): " + obj(as.matrix(H[K+1]) - X))
+    [H, H_prime] = autoencoder_forwardPass(X, W, b, L, activation, output_activation)
+    print("EPOCHS=0 OBJ (FULL DATA): " + autoencoder_obj(as.matrix(H[K+1]) - X))
   }
 
-  iter = 0
-  num_iters_per_epoch = ceil(n / batch_size)
-  max_iterations = max_epochs * num_iters_per_epoch
-  beg = 1
-  while( iter < max_iterations ) {
-    end = min(beg + batch_size - 1, n)
-    X_batch = X[beg:end,]
+  if( use_ps ) {
+    [W, b] = autoencoder_trainParamserv(X, W, b, L, activation, output_activation, max_epochs,
+      batch_size, step, decay, mu, ps_workers, ps_utype)
+  }
+  else {
+    iter = 0
+    num_iters_per_epoch = ceil(n / batch_size)
+    max_iterations = max_epochs * num_iters_per_epoch
+    beg = 1
+    while( iter < max_iterations ) {
+      end = min(beg + batch_size - 1, n)
+      X_batch = X[beg:end,]
 
-    [H, H_prime] = forwardPass(X_batch, W, b, L, activation, output_activation)
-    E = as.matrix(H[K+1]) - X_batch
-    [W_grad, b_grad] = backwardPass(E, H, H_prime, W)
+      [H, H_prime] = autoencoder_forwardPass(X_batch, W, b, L, activation, output_activation)
+      E = as.matrix(H[K+1]) - X_batch
+      [W_grad, b_grad] = autoencoder_backwardPass(E, H, H_prime, W)
 
-    if( verbose )
-      print("epochs=%5.4f BATCH beg=%d end=%d obj=%f", (iter / num_iters_per_epoch), beg, end, obj(E))
+      if( verbose )
+        print("epochs=%5.4f BATCH beg=%d end=%d obj=%f", (iter / num_iters_per_epoch), beg, end, autoencoder_obj(E))
 
-    local_step = step / nrow(X_batch)
-    W_new = list()
-    b_new = list()
-    upd_W_new = list()
-    upd_b_new = list()
-    for( k in 1:K ) {
-      uW = mu * as.matrix(upd_W[k]) - local_step * as.matrix(W_grad[k])
-      ub = mu * as.matrix(upd_b[k]) - local_step * as.matrix(b_grad[k])
-      W_new = append(W_new, as.matrix(W[k]) + uW)
-      b_new = append(b_new, as.matrix(b[k]) + ub)
-      upd_W_new = append(upd_W_new, uW)
-      upd_b_new = append(upd_b_new, ub)
-    }
-    W = W_new
-    b = b_new
-    upd_W = upd_W_new
-    upd_b = upd_b_new
+      local_step = step / nrow(X_batch)
+      W_new = list()
+      b_new = list()
+      upd_W_new = list()
+      upd_b_new = list()
+      for( k in 1:K ) {
+        uW = mu * as.matrix(upd_W[k]) - local_step * as.matrix(W_grad[k])
+        ub = mu * as.matrix(upd_b[k]) - local_step * as.matrix(b_grad[k])
+        W_new = append(W_new, as.matrix(W[k]) + uW)
+        b_new = append(b_new, as.matrix(b[k]) + ub)
+        upd_W_new = append(upd_W_new, uW)
+        upd_b_new = append(upd_b_new, ub)
+      }
+      W = W_new
+      b = b_new
+      upd_W = upd_W_new
+      upd_b = upd_b_new
 
-    iter = iter + 1
-    if( end == n ) beg = 1
-    else beg = end + 1
+      iter = iter + 1
+      if( end == n ) beg = 1
+      else beg = end + 1
 
-    if( iter %% num_iters_per_epoch == 0 ) {
-      step = step * decay
-      if( full_obj ) {
-        [H, H_prime] = forwardPass(X, W, b, L, activation, output_activation)
-        epochs = iter %/% num_iters_per_epoch
-        print("EPOCHS=" + epochs + " iter=" + iter + " OBJ (FULL DATA)=" + obj(as.matrix(H[K+1]) - X))
+      if( iter %% num_iters_per_epoch == 0 ) {
+        step = step * decay
+        if( full_obj ) {
+          [H, H_prime] = autoencoder_forwardPass(X, W, b, L, activation, output_activation)
+          epochs = iter %/% num_iters_per_epoch
+          print("EPOCHS=" + epochs + " iter=" + iter + " OBJ (FULL DATA)=" + autoencoder_obj(as.matrix(H[K+1]) - X))
+        }
       }
     }
   }
 
-  [H, H_prime] = forwardPass(X, W, b, L, activation, output_activation)
+  [H, H_prime] = autoencoder_forwardPass(X, W, b, L, activation, output_activation)
   H_all = list()
   for( k in 1:K )
     H_all = append(H_all, t(permut) %*% as.matrix(H[k+1]))
   HIDDEN = as.matrix(H_all[L])
 }
 
-isValidActivation = function(String f) return(Boolean valid) {
+autoencoder_isValidActivation = function(String f) return(Boolean valid) {
   valid = f == "none" | f == "tanh" | f == "sigmoid" | f == "relu"
 }
 
-applyActivation = function(Matrix[Double] X, String f) return(Matrix[Double] Y, Matrix[Double] Y_prime) {
+autoencoder_applyActivation = function(Matrix[Double] X, String f) return(Matrix[Double] Y, Matrix[Double] Y_prime) {
   if( f == "tanh" ) {
     Y = tanh(X)
     Y_prime = 1 - Y^2
@@ -208,7 +223,7 @@ applyActivation = function(Matrix[Double] X, String f) return(Matrix[Double] Y, 
 
 # H[k] is the input of layer k (H[1] = X, H[K+1] = reconstruction),
 # H_prime[k] is the activation derivative of layer k
-forwardPass = function(Matrix[Double] X, List[Unknown] W, List[Unknown] b, Integer L,
+autoencoder_forwardPass = function(Matrix[Double] X, List[Unknown] W, List[Unknown] b, Integer L,
   String activation, String output_activation)
   return(List[Unknown] H, List[Unknown] H_prime)
 {
@@ -223,13 +238,13 @@ forwardPass = function(Matrix[Double] X, List[Unknown] W, List[Unknown] b, Integ
       f = "none"
     if( k == K )
       f = output_activation
-    [Hk, Hk_prime] = applyActivation(Z, f)
+    [Hk, Hk_prime] = autoencoder_applyActivation(Z, f)
     H = append(H, Hk)
     H_prime = append(H_prime, Hk_prime)
   }
 }
 
-backwardPass = function(Matrix[Double] E, List[Unknown] H, List[Unknown] H_prime, List[Unknown] W)
+autoencoder_backwardPass = function(Matrix[Double] E, List[Unknown] H, List[Unknown] H_prime, List[Unknown] W)
   return(List[Unknown] W_grad, List[Unknown] b_grad)
 {
   K = length(W)
@@ -251,6 +266,118 @@ backwardPass = function(Matrix[Double] E, List[Unknown] H, List[Unknown] H_prime
   }
 }
 
-obj = function(Matrix[Double] E) return(Double val) {
+autoencoder_obj = function(Matrix[Double] E) return(Double val) {
   val = 0.5 * sum(E^2)
+}
+
+# Trains W and b with one paramserv call; the model list holds W[1..K], b[1..K], their momentum
+# velocities and a 1 x 2 state [current step size, number of updates so far]
+autoencoder_trainParamserv = function(Matrix[Double] X, List[Unknown] W, List[Unknown] b, Integer L,
+  String activation, String output_activation, Integer max_epochs, Integer batch_size, Double step,
+  Double decay, Double mu, Integer workers, String utype)
+  return(List[Unknown] W, List[Unknown] b)
+{
+  n = nrow(X)
+  K = length(W)
+
+  # paramserv gives every worker ceil(n/workers) contiguous rows, the last one the remainder
+  rows_w = ceil(n / workers)
+  num_full = n %/% rows_w
+  rows_last = n - num_full * rows_w
+  if( utype == "BSP" ) {
+    # all workers update together once per batch, with their summed gradients
+    updates_per_epoch = ceil(rows_w / batch_size)
+    scale = 1 / ceil(n / rows_w)
+  }
+  else {
+    # every batch of every worker is one update
+    updates_per_epoch = num_full * ceil(rows_w / batch_size) + ceil(rows_last / batch_size)
+    scale = 1
+  }
+
+  model = list()
+  for( k in 1:K )
+    model = append(model, as.matrix(W[k]))
+  for( k in 1:K )
+    model = append(model, as.matrix(b[k]))
+  for( k in 1:(2*K) )
+    model = append(model, 0 * as.matrix(model[k]))
+  model = append(model, cbind(as.matrix(step), as.matrix(0)))
+  model = autoencoder_resetListStatus(model)
+
+  hyperparams = list(K=K, L=L, activation=activation, output_activation=output_activation,
+    mu=mu, decay=decay, scale=scale, updates_per_epoch=updates_per_epoch)
+  model = paramserv(model=model, features=X, labels=X,
+    upd=".builtinNS::autoencoder_gradients", agg=".builtinNS::autoencoder_aggregation",
+    mode="LOCAL", utype=utype, freq="BATCH", epochs=max_epochs, batchsize=batch_size,
+    k=workers, scheme="DISJOINT_CONTIGUOUS", hyperparams=hyperparams)
+
+  W = list()
+  b = list()
+  for( k in 1:K ) {
+    W = append(W, as.matrix(model[k]))
+    b = append(b, as.matrix(model[K+k]))
+  }
+}
+
+# paramserv update function: batch-averaged gradients of W[1..K] and b[1..K]
+autoencoder_gradients = function(List[Unknown] model, List[Unknown] hyperparams,
+  Matrix[Double] features, Matrix[Double] labels)
+  return(List[Unknown] gradients)
+{
+  K = as.integer(as.scalar(hyperparams["K"]))
+  L = as.integer(as.scalar(hyperparams["L"]))
+  activation = as.scalar(hyperparams["activation"])
+  output_activation = as.scalar(hyperparams["output_activation"])
+  W = list()
+  b = list()
+  for( k in 1:K ) {
+    W = append(W, as.matrix(model[k]))
+    b = append(b, as.matrix(model[K+k]))
+  }
+  [H, H_prime] = autoencoder_forwardPass(features, W, b, L, activation, output_activation)
+  [W_grad, b_grad] = autoencoder_backwardPass(as.matrix(H[K+1]) - labels, H, H_prime, W)
+  gradients = list()
+  for( k in 1:K )
+    gradients = append(gradients, as.matrix(W_grad[k]) / nrow(features))
+  for( k in 1:K )
+    gradients = append(gradients, as.matrix(b_grad[k]) / nrow(features))
+  gradients = autoencoder_resetListStatus(gradients)
+}
+
+# paramserv aggregation function: momentum update of W and b, step decay after each epoch
+autoencoder_aggregation = function(List[Unknown] model, List[Unknown] hyperparams,
+  List[Unknown] gradients)
+  return(List[Unknown] model_result)
+{
+  P = length(gradients)
+  mu = as.double(as.scalar(hyperparams["mu"]))
+  decay = as.double(as.scalar(hyperparams["decay"]))
+  scale = as.double(as.scalar(hyperparams["scale"]))
+  updates_per_epoch = as.double(as.scalar(hyperparams["updates_per_epoch"]))
+  state = as.matrix(model[2*P+1])
+  step = as.scalar(state[1,1])
+  updates = as.scalar(state[1,2]) + 1
+
+  params = list()
+  velocities = list()
+  for( p in 1:P ) {
+    v = mu * as.matrix(model[P+p]) - step * scale * as.matrix(gradients[p])
+    params = append(params, as.matrix(model[p]) + v)
+    velocities = append(velocities, v)
+  }
+  if( updates %% updates_per_epoch == 0 )
+    step = step * decay
+
+  model_result = params
+  for( p in 1:P )
+    model_result = append(model_result, as.matrix(velocities[p]))
+  model_result = append(model_result, cbind(as.matrix(step), as.matrix(updates)))
+  model_result = autoencoder_resetListStatus(model_result)
+}
+
+# Lists built with append() carry a cleanup-status array one entry shorter than the list,
+# which makes paramserv's list cleanup fail; a list left-indexing assignment re-sizes it
+autoencoder_resetListStatus = function(List[Unknown] L) return(List[Unknown] L) {
+  L[1] = as.matrix(L[1])
 }

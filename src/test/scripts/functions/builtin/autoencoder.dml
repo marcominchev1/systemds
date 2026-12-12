@@ -45,7 +45,8 @@ for( k in 1:K ) {
   decay=$decay, mu=$mu, W_rand=W_rand, order_rand=order_rand)
 [W, b, HIDDEN, H_all] = autoencoder(X=X, hidden_layers=hidden, max_epochs=$epochs,
   activation=$act, output_activation=$out_act, batch_size=$batch, step=$step,
-  decay=$decay, mu=$mu, W_rand=W_rand, order_rand=order_rand)
+  decay=$decay, mu=$mu, W_rand=W_rand, order_rand=order_rand,
+  use_ps=$use_ps, ps_workers=$workers, ps_utype=$utype)
 
 # reconstruction loss on the standardized data before and after training
 sds = colSds(X)
