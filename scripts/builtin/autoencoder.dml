@@ -78,20 +78,10 @@ m_autoencoder = function(Matrix[Double] X, Matrix[Double] hidden_layers, Integer
   L = length(hidden_layers)
   K = 2 * L
 
-  if( n < 2 )
-    stop("autoencoder: X must have at least two rows, but has " + n)
-  if( L < 1 | sum(hidden_layers < 1) > 0 )
-    stop("autoencoder: hidden_layers must be a non-empty vector of positive layer sizes")
   if( !autoencoder_isValidActivation(activation) | activation == "none" )
     stop("autoencoder: unsupported activation '" + activation + "'")
   if( !autoencoder_isValidActivation(output_activation) )
     stop("autoencoder: unsupported output_activation '" + output_activation + "'")
-  if( length(W_rand) != 0 & length(W_rand) != K )
-    stop("autoencoder: W_rand must be empty or contain " + K + " matrices, but contains " + length(W_rand))
-  if( length(order_rand) != 0 & (nrow(order_rand) != n | ncol(order_rand) != 1) )
-    stop("autoencoder: order_rand must be a " + n + " x 1 vector")
-  if( use_ps & (ps_workers < 1 | (ps_utype != "BSP" & ps_utype != "ASP")) )
-    stop("autoencoder: ps_workers must be positive and ps_utype must be BSP or ASP")
 
   # layer sizes: m, h1, ..., hL, ..., h1, m
   h = matrix(hidden_layers, rows=L, cols=1)
@@ -121,12 +111,8 @@ m_autoencoder = function(Matrix[Double] X, Matrix[Double] hidden_layers, Integer
     cols_k = as.integer(as.scalar(dims[k,1]))
     if( length(W_rand) == 0 )
       Wr = rand(rows=rows_k, cols=cols_k, min=-1, max=1, pdf="uniform")
-    else {
+    else
       Wr = as.matrix(W_rand[k])
-      if( nrow(Wr) != rows_k | ncol(Wr) != cols_k )
-        stop("autoencoder: W_rand[" + k + "] must be " + rows_k + " x " + cols_k
-          + ", but is " + nrow(Wr) + " x " + ncol(Wr))
-    }
     W = append(W, sqrt(6) / sqrt(rows_k + cols_k) * Wr)
     b = append(b, matrix(0, rows=rows_k, cols=1))
     upd_W = append(upd_W, matrix(0, rows=rows_k, cols=cols_k))
